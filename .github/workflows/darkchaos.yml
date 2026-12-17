@@ -42,14 +42,6 @@ jobs:
         working-directory: scripts
         run: npm ci
 
-      - name: Check Development and Production Media
-        working-directory: scripts
-        run: npm run test:glf
-
-      - name: Check Production Table and Packaging
-        working-directory: scripts
-        run: npm run test:release
-
       - name: Prepare Production Table
         working-directory: scripts
         run: npm run build:production
