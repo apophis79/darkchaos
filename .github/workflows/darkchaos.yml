@@ -2,520 +2,297 @@ name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "*" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.8"
+  GODOT_SHA256: "a7e86c1dcbf8a1846f5f26c3d35a2bdd222459b5fc74c52f13f4422941e38001"
+  GMC_REPOSITORY: "jsm174/vpx-gmc-plugin"
+  GMC_RELEASE_TAG: "latest"
+  GMC_COMMIT: "c27beda27a7b18a393ec5147af521605042f122e"
+
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   build:
     runs-on: windows-latest
-
     outputs:
       build_number: ${{ steps.version.outputs.build_number }}
 
     steps:
-      # --------------------------------------------------
-      # CHECKOUT
-      # --------------------------------------------------
-
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-
-      # --------------------------------------------------
-      # GAME / VERSION
-      # --------------------------------------------------
-
-      - name: Read Game Name from File
-        id: gamename
-        run: |
-          $game_name = Get-Content gamename.txt | Select-Object -First 1
-          echo "game_name=$game_name" >> $env:GITHUB_OUTPUT
-        shell: pwsh
-
-      - name: Set Build Number from GitHub Run
+      - name: Read Game Name and Build Number
         id: version
         run: |
-          echo "build_number=${{ github.run_number }}" >> $env:GITHUB_OUTPUT
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # BUILD VPX SCRIPT
-      # --------------------------------------------------
+          $gameName = (Get-Content gamename.txt -Raw).Trim()
+          "game_name=$gameName" >> $env:GITHUB_OUTPUT
+          "build_number=$env:GITHUB_RUN_NUMBER" >> $env:GITHUB_OUTPUT
 
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 16
+          node-version: 22
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
 
-      - name: Install Grunt CLI
-        run: npm install -g grunt-cli
-        shell: pwsh
+      - name: Install Script Dependencies
+        working-directory: scripts
+        run: npm ci
 
-      - name: Run Grunt to Concat VPX Files and Set Production Mode
+      - name: Concatenate Production Script
+        working-directory: scripts
+        run: npx --no-install grunt concat:prod
+
+      - name: Prepare Production Table
         run: |
-          cd scripts
-
-          npm install
-          grunt concat:prod
-
-          # Replace production mode
-          $lines = Get-Content dest/vpx/tablescript.vbs
-
-          $lines = $lines | ForEach-Object {
-            if ($_ -eq 'Dim glf_production_mode : glf_production_mode = False') {
-              'Dim glf_production_mode : glf_production_mode = True'
-            } else {
-              $_
-            }
+          $gameName = (Get-Content gamename.txt -Raw).Trim()
+          if ($gameName -notmatch '^[\w-]+$') { throw 'Invalid table folder name' }
+          function Replace-Once {
+              param([string]$Text, [string]$Pattern, [string]$Replacement, [string]$Label)
+              $regex = [regex]::new($Pattern)
+              if ($regex.Matches($Text).Count -ne 1) { throw "Expected exactly one $Label" }
+              return $regex.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $Replacement })
           }
-
-          # Replace function count
-          $lines = $lines | ForEach-Object {
-            if ($_ -eq 'Dim glf_FuncCount : glf_FuncCount = 0') {
-              'Dim glf_FuncCount : glf_FuncCount = 9999'
-            } else {
-              $_
-            }
+          $script = Get-Content scripts/dest/vpx/tablescript.vbs -Raw
+          $script = Replace-Once $script '(?m)^Dim glf_production_mode : glf_production_mode = (?:False|True)\r?$' 'Dim glf_production_mode : glf_production_mode = True' 'production flag'
+          $script = Replace-Once $script '(?m)^Dim glf_FuncCount : glf_FuncCount = (?:0|9999)\r?$' 'Dim glf_FuncCount : glf_FuncCount = 9999' 'cached function counter'
+          # The loader also owns Dark Chaos's switch aliases and audio UID map.
+          $loader = Get-Content -LiteralPath "$gameName/script.vbs" -Raw
+          $loader = Replace-Once $loader '(?m)^Dim soundUidMap\r?$' '' 'loader audio-map declaration'
+          $script = $script -replace '(?im)^\s*Option Explicit\s*$', ''
+          $script = Replace-Once $loader '(?m)^Include\("scripts\\dest\\vpx\\tablescript\.vbs"\)\r?$' $script 'table script include'
+          $names = [regex]::Matches($script, '(?im)^\s*Const cGameName\s*=\s*"([\w-]+)"')
+          if ($names.Count -ne 1 -or $script -notmatch '(?m)^Dim bcpExeName : bcpExeName = CGameName & "_gmc"\r?$') {
+              throw 'Review the CGameName/bcpExeName pack naming'
           }
-
-          $lines | Set-Content dest/vpx/tablescript.vbs
-
-          # Move modified script into game folder
-          Move-Item `
-            -Path dest/vpx/tablescript.vbs `
-            -Destination ../${{ steps.gamename.outputs.game_name }}/script.vbs `
-            -Force
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # LOCK GAMEDATA
-      # --------------------------------------------------
-
-      - name: Install jq
-        run: |
-          choco install jq -y
-        shell: pwsh
-
-      - name: Modify Locked Property in JSON
-        run: |
-          jq '.locked = 1' ${{ steps.gamename.outputs.game_name }}/gamedata.json > temp.json
-          mv temp.json ${{ steps.gamename.outputs.game_name }}/gamedata.json
-        shell: bash
-
-
-      # --------------------------------------------------
-      # BUILD VPX
-      # --------------------------------------------------
+          $mediaName = $names[0].Groups[1].Value + '_gmc'
+          $staging = Join-Path 'build' ('table-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          $tableDirectory = Join-Path $staging $gameName
+          Copy-Item -LiteralPath $gameName -Destination $tableDirectory -Recurse -Force
+          $displayFiles = 0
+          foreach ($item in Get-ChildItem -LiteralPath "$tableDirectory/gameitems" -Filter '*.json' -File -Force) {
+              $original = Get-Content -LiteralPath $item.FullName -Raw
+              $updated = $original -replace '(?i)("image_src_link"\s*:\s*")ctrl://BCP/display(\?[^"]*)"', '$1ctrl://gmc/display$2"'
+              if ($updated -cne $original) {
+                  Set-Content -LiteralPath $item.FullName -Value $updated -NoNewline -Force
+                  $displayFiles++
+              }
+          }
+          if ($displayFiles -eq 0) { throw 'No BCP display links found in the production table' }
+          $dataPath = Join-Path $tableDirectory 'gamedata.json'
+          $data = Replace-Once (Get-Content -LiteralPath $dataPath -Raw) '"locked"\s*:\s*\d+' '"locked": 1' 'table lock'
+          Set-Content -LiteralPath $dataPath -Value $data -NoNewline -Force
+          Set-Content -LiteralPath (Join-Path $tableDirectory 'script.vbs') -Value $script -NoNewline -Force
+          @{ gameName = $gameName; mediaName = $mediaName; tableDirectory = $tableDirectory } |
+              ConvertTo-Json | Set-Content build/production.json
 
       - name: Download vpxtool
         run: |
-          Invoke-WebRequest `
-            -Uri https://github.com/francisdb/vpxtool/releases/download/v0.40.1/vpxtool-windows-x86_64-v0.40.1.zip `
-            -OutFile vpxtool.zip
+          Invoke-WebRequest -Uri https://github.com/francisdb/vpxtool/releases/download/v0.40.1/vpxtool-windows-x86_64-v0.40.1.zip -OutFile build/vpxtool.zip
+          Expand-Archive build/vpxtool.zip -DestinationPath build/vpxtool
 
-          Expand-Archive vpxtool.zip -DestinationPath .\vpxtool
-        shell: pwsh
-
-      - name: Assemble VPX File
+      - name: Assemble Production VPX
         run: |
-          .\vpxtool\vpxtool.exe assemble ${{ steps.gamename.outputs.game_name }}
-
-          Rename-Item `
-            -Path .\${{ steps.gamename.outputs.game_name }}.vpx `
-            -NewName "${{ steps.gamename.outputs.game_name }}${{ steps.version.outputs.build_number }}.vpx"
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # CHECK FOR GODOT
-      # --------------------------------------------------
-
-      - name: Check for Godot Project Folder
-        id: check_godot
-        run: |
-          if (Test-Path ".\godot\${{ steps.gamename.outputs.game_name }}-gmcdisplay") {
-            echo "exists=true" >> $env:GITHUB_OUTPUT
-          } else {
-            echo "exists=false" >> $env:GITHUB_OUTPUT
-          }
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # NON-GODOT GAME
-      # --------------------------------------------------
-
-      - name: Upload VPX Artifact
-        if: steps.check_godot.outputs.exists == 'false'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.gamename.outputs.game_name }}_${{ steps.version.outputs.build_number }}
-          path: ./${{ steps.gamename.outputs.game_name }}${{ steps.version.outputs.build_number }}.vpx
-
-
-      # --------------------------------------------------
-      # DOWNLOAD GODOT
-      # --------------------------------------------------
-
-      - name: Download Godot 4.6.2
-        if: steps.check_godot.outputs.exists == 'true'
-        run: |
-          Invoke-WebRequest `
-            -Uri https://github.com/godotengine/godot/releases/download/4.6.2-stable/Godot_v4.6.2-stable_win64.exe.zip `
-            -OutFile godot.zip
-
-          Expand-Archive godot.zip -DestinationPath godot_engine
-        shell: pwsh
-
-      - name: Download and Extract Godot 4.6.2 Export Templates
-        if: steps.check_godot.outputs.exists == 'true'
-        run: |
-          $target = "$env:APPDATA\Godot\export_templates\4.6.2.stable"
-          $temp = "temp_templates"
-
-          Invoke-WebRequest `
-            -Uri https://github.com/godotengine/godot/releases/download/4.6.2-stable/Godot_v4.6.2-stable_export_templates.tpz `
-            -OutFile templates.tpz
-
-          New-Item -ItemType Directory -Force -Path $temp | Out-Null
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-
-          tar -xf templates.tpz -C $temp
-
-          Move-Item "$temp/templates/*" $target -Force
-
-          Remove-Item $temp -Recurse -Force
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # EXPORT GODOT - WINDOWS
-      # --------------------------------------------------
-
-      - name: Export Godot - Windows
-        if: steps.check_godot.outputs.exists == 'true'
-        run: |
-          New-Item -ItemType Directory -Force -Path godot_builds | Out-Null
-
-          $gameName = "${{ steps.gamename.outputs.game_name }}"
-          $tableName = $gameName -replace '-Dev$', ''
-
-          $projectPath = ".\godot\$gameName-gmcdisplay"
-          $godot = ".\godot_engine\Godot_v4.6.2-stable_win64.exe"
-
-          $buildDir = (Resolve-Path ".\godot_builds").Path
-          $output = "$buildDir\${tableName}_gmc.exe"
-
-          Write-Host "Exporting Windows build to $output"
-
-          & $godot `
-            --headless `
-            --path $projectPath `
-            --export-release "Windows Desktop" `
-            $output `
-            2>&1 | Tee-Object -FilePath godot_windows_export.log
-
-          if (!(Test-Path $output)) {
-            Write-Host "Windows export failed."
-            Get-Content godot_windows_export.log
-            exit 1
+          $production = Get-Content build/production.json -Raw | ConvertFrom-Json
+          & ./build/vpxtool/vpxtool.exe assemble $production.tableDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'VPX assembly failed' }
+          $verification = & ./build/vpxtool/vpxtool.exe verify --json ($production.tableDirectory + '.vpx') | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$verification -or @($verification | Where-Object { !$_.valid }).Count -gt 0) {
+            throw 'Production VPX verification failed'
           }
 
-          Write-Host "Windows export succeeded:"
-          Get-Item $output
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # EXPORT GODOT - LINUX
-      # --------------------------------------------------
-
-      - name: Export Godot - Linux
-        if: steps.check_godot.outputs.exists == 'true'
+      - name: Export PCK and Stage Matching GMC Runtimes
         run: |
-          $gameName = "${{ steps.gamename.outputs.game_name }}"
-          $tableName = $gameName -replace '-Dev$', ''
-
-          $projectPath = ".\godot\$gameName-gmcdisplay"
-          $godot = ".\godot_engine\Godot_v4.6.2-stable_win64.exe"
-
-          $buildDir = (Resolve-Path ".\godot_builds").Path
-          $output = "$buildDir\${tableName}_gmc.x86_64"
-
-          Write-Host "Exporting Linux build to $output"
-
-          & $godot `
-            --headless `
-            --path $projectPath `
-            --export-release "Linux" `
-            $output `
-            2>&1 | Tee-Object -FilePath godot_linux_export.log
-
-          if (!(Test-Path $output)) {
-            Write-Host "Linux export failed."
-            Get-Content godot_linux_export.log
-            exit 1
+          $production = Get-Content build/production.json -Raw | ConvertFrom-Json
+          $downloads = Join-Path $PWD 'build/downloads'
+          New-Item -ItemType Directory -Force -Path $downloads | Out-Null
+          function Get-VerifiedArchive {
+              param([string]$Url, [string]$Name, [string]$Sha256)
+              $archive = Join-Path $downloads $Name
+              if (!(Test-Path -LiteralPath $archive)) {
+                  Invoke-WebRequest -Uri $Url -OutFile $archive
+              }
+              if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Sha256) {
+                  throw "Checksum mismatch for $Name. Review the runtime pins in this workflow and remove the stale download before retrying."
+              }
+              return $archive
           }
-
-          Write-Host "Linux export succeeded:"
-          Get-Item $output
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # EXPORT GODOT - MACOS
-      # --------------------------------------------------
-
-      - name: Export Godot - macOS
-        if: steps.check_godot.outputs.exists == 'true'
-        run: |
-          $gameName = "${{ steps.gamename.outputs.game_name }}"
-          $tableName = $gameName -replace '-Dev$', ''
-
-          $projectPath = ".\godot\$gameName-gmcdisplay"
-          $projectFile = "$projectPath\project.godot"
-
-          $godot = ".\godot_engine\Godot_v4.6.2-stable_win64.exe"
-
-          $buildDir = (Resolve-Path ".\godot_builds").Path
-          $output = "$buildDir\${tableName}_gmc.zip"
-
-          # --------------------------------------------------
-          # Set the macOS application bundle name.
-          #
-          # Example:
-          #
-          # DarkChaos_gmc.zip
-          #   └── DarkChaos_gmc.app
-          #
-          # The base Godot project name is left unchanged.
-          # --------------------------------------------------
-
-          $macAppName = "${tableName}_gmc"
-
-          Write-Host "Setting macOS application name to: $macAppName"
-
-          if (!(Test-Path $projectFile)) {
-            Write-Host "project.godot not found: $projectFile"
-            exit 1
+          $editorName = "Godot_v$($env:GODOT_VERSION)-stable_win64.exe.zip"
+          $editorUrl = "https://github.com/godotengine/godot/releases/download/$($env:GODOT_VERSION)-stable/$editorName"
+          $archive = Get-VerifiedArchive $editorUrl $editorName $env:GODOT_SHA256
+          $editorDirectory = Join-Path $PWD 'build/godot-editor'
+          Expand-Archive -LiteralPath $archive -DestinationPath $editorDirectory -Force
+          $godot = Join-Path $editorDirectory "Godot_v$($env:GODOT_VERSION)-stable_win64_console.exe"
+          $version = & $godot --version
+          if ($LASTEXITCODE -ne 0 -or "$version" -notmatch "^$([regex]::Escape($env:GODOT_VERSION))\.stable") {
+              throw "Expected Godot $($env:GODOT_VERSION).stable, got $version"
           }
-
-          $content = Get-Content $projectFile
-
-          # Replace existing macOS override if one already exists.
-          if ($content -match '^config/name\.macos=') {
-
-            $content = $content | ForEach-Object {
-              if ($_ -match '^config/name\.macos=') {
-                "config/name.macos=`"$macAppName`""
+          $project = Join-Path $PWD 'godot/DarkChaos-Dev-gmcdisplay'
+          $mediaDirectory = Join-Path $PWD 'build/media'
+          New-Item -ItemType Directory -Force -Path $mediaDirectory | Out-Null
+          $pack = Join-Path $mediaDirectory ($production.mediaName + '.pck')
+          if (Test-Path -LiteralPath $pack) { Remove-Item -LiteralPath $pack }
+          & $godot --headless --path $project --import
+          if ($LASTEXITCODE -ne 0) { throw 'Godot import failed' }
+          & $godot --headless --path $project --export-pack 'GMC Pack' $pack
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $pack) -or (Get-Item -LiteralPath $pack).Length -eq 0) {
+              throw 'Godot PCK export failed'
+          }
+          # These checksums pin the rolling GMC release to GMC_COMMIT and Godot 4.8.
+          $targets = @(
+              @{ name='windows-x64'; extension='dll'; archive='vpx-gmc-plugin-windows-x64.zip'; sha256='1cf9e283dc0ae8c319355c51b4b10f9ea9f05c14a4e66f46c287dd587d2091d4' },
+              @{ name='windows-x86'; extension='dll'; archive='vpx-gmc-plugin-windows-x86.zip'; sha256='8bcdeb580c7ba687a5b23341609979261fb1b3c466d63a504593ca54c1a3d643' },
+              @{ name='linux-x64'; extension='so'; archive='vpx-gmc-plugin-linux-x64.tar.gz'; sha256='0706ce940f2fb63677fd464280895ba1a7493fbde3425aff5a2cf77b72428488' },
+              @{ name='linux-aarch64'; extension='so'; archive='vpx-gmc-plugin-linux-aarch64.tar.gz'; sha256='13a63314d431d0ecfb78c62e49e547ef088c84b72975dbadfb860db7289cb0ec' },
+              @{ name='macos-x64'; extension='dylib'; archive='vpx-gmc-plugin-macos-x64.tar.gz'; sha256='21dd6d6f0d0e87b47495b26ba81ca24d859464767eab9d53dbcf80aa9cc2faa6' },
+              @{ name='macos-arm64'; extension='dylib'; archive='vpx-gmc-plugin-macos-arm64.tar.gz'; sha256='aa6b3666d0a63daf71081746c92ed3673889c38dfd91f18f646062d3b8098dc7' }
+          )
+          foreach ($target in $targets) {
+              $url = "https://github.com/$($env:GMC_REPOSITORY)/releases/download/$($env:GMC_RELEASE_TAG)/$($target.archive)"
+              $archive = Get-VerifiedArchive $url $target.archive $target.sha256
+              $destination = Join-Path $PWD "build/runtimes/$($target.name)"
+              New-Item -ItemType Directory -Force -Path $destination | Out-Null
+              if ($target.archive.EndsWith('.zip')) {
+                  Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
               } else {
-                $_
+                  & tar -xzf $archive -C $destination
+                  if ($LASTEXITCODE -ne 0) { throw "Could not unpack $archive" }
               }
-            }
-
-          } else {
-
-            # Insert macOS override immediately after config/name.
-            $newContent = @()
-            $inserted = $false
-
-            foreach ($line in $content) {
-              $newContent += $line
-
-              if (!$inserted -and $line -match '^config/name=') {
-                $newContent += "config/name.macos=`"$macAppName`""
-                $inserted = $true
+              foreach ($name in @('plugin.cfg', "plugin-gmc.$($target.extension)", "libgodot.$($target.extension)")) {
+                  $file = Join-Path $destination "gmc/$name"
+                  if (!(Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -eq 0) {
+                      throw "Missing runtime file: $file"
+                  }
               }
-            }
-
-            if (!$inserted) {
-              Write-Host "Could not find config/name in project.godot"
-              exit 1
-            }
-
-            $content = $newContent
           }
+          @{ repository=$env:GMC_REPOSITORY; commit=$env:GMC_COMMIT; godotVersion=$env:GODOT_VERSION; targets=$targets } |
+              ConvertTo-Json -Depth 5 | Set-Content build/runtime.json
 
-          $content | Set-Content $projectFile
-
-          Write-Host "macOS application configuration:"
-          Get-Content $projectFile | Select-String "config/name"
-
-          Write-Host "Exporting macOS build to $output"
-
-          & $godot `
-            --headless `
-            --path $projectPath `
-            --export-release "macOS" `
-            $output `
-            2>&1 | Tee-Object -FilePath godot_macos_export.log
-
-          if (!(Test-Path $output)) {
-            Write-Host "macOS export failed."
-            Get-Content godot_macos_export.log
-            exit 1
-          }
-
-          Write-Host "macOS export succeeded:"
-          Get-Item $output
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # CREATE PLATFORM RELEASE DIRECTORIES
-      # --------------------------------------------------
-
-      - name: Create Platform Release Folders
-        if: steps.check_godot.outputs.exists == 'true'
+      - name: Package Production Releases
         run: |
-          $gameName = "${{ steps.gamename.outputs.game_name }}"
-          $tableName = $gameName -replace '-Dev$', ''
-          $buildNumber = "${{ steps.version.outputs.build_number }}"
-
-          $windowsDir = "release\windows"
-          $linuxDir   = "release\linux"
-          $macDir     = "release\macos"
-
-          New-Item -ItemType Directory -Force -Path $windowsDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $linuxDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $macDir | Out-Null
-
-
-          # --------------------------------------------------
-          # FUNCTION: COPY SHARED GAME FILES
-          # --------------------------------------------------
-
-          function Copy-SharedFiles {
-            param(
-              [string]$Destination
-            )
-
-            # VPX
-            Copy-Item `
-              "${gameName}${buildNumber}.vpx" `
-              -Destination $Destination
-
-
-            # DirectB2S - optional
-            if (Test-Path "${gameName}.directb2s") {
-              Copy-Item `
-                "${gameName}.directb2s" `
-                -Destination $Destination
-            }
-
-
-            # Default INI - optional
-            if (Test-Path "default_ini_settings.txt") {
-              $iniName = "${gameName}${buildNumber}.ini"
-
-              Copy-Item `
-                "default_ini_settings.txt" `
-                -Destination (Join-Path $Destination $iniName)
-            }
-
-
-            # BCP Controller
-            if (Test-Path "bcp-controller") {
-              Copy-Item `
-                "bcp-controller" `
-                -Destination (Join-Path $Destination "bcp-controller") `
-                -Recurse `
-                -Force
-            }
+          $production = Get-Content build/production.json -Raw | ConvertFrom-Json
+          $runtime = Get-Content build/runtime.json -Raw | ConvertFrom-Json
+          $buildNumber = $env:GITHUB_RUN_NUMBER
+          if ($buildNumber -notmatch '^\d+$') { throw 'Invalid build number' }
+          $table = $production.tableDirectory + '.vpx'
+          $pack = Join-Path 'build/media' ($production.mediaName + '.pck')
+          foreach ($file in @($table, $pack)) {
+              if (!(Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -eq 0) {
+                  throw "Missing release file: $file"
+              }
+          }
+          $packHash = (Get-FileHash -LiteralPath $pack -Algorithm SHA256).Hash.ToLowerInvariant()
+          $output = Join-Path 'build/releases' $buildNumber
+          if (Test-Path -LiteralPath $output) { throw "Release directory already exists: $output" }
+          $tableName = $production.gameName + $buildNumber
+          foreach ($target in $runtime.targets) {
+              $destination = Join-Path $output $target.name
+              New-Item -ItemType Directory -Path "$destination/plugins" -Force | Out-Null
+              Copy-Item -LiteralPath $table -Destination "$destination/$tableName.vpx"
+              Copy-Item -LiteralPath $pack -Destination "$destination/$($production.mediaName).pck"
+              Copy-Item -LiteralPath "build/runtimes/$($target.name)/gmc" -Destination "$destination/plugins/gmc" -Recurse
+              $backglass = $production.gameName + '.directb2s'
+              if (Test-Path -LiteralPath $backglass) {
+                  Copy-Item -LiteralPath $backglass -Destination "$destination/$tableName.directb2s"
+              }
+              # Keep the default artwork; offer the GMC two-screen overlay as an alternative.
+              $twoScreen = 'Dark Chaos (Apophis 2025) v3.0 2scr.directb2s'
+              if (Test-Path -LiteralPath $twoScreen) {
+                  $data = Get-Content -LiteralPath $twoScreen -Raw
+                  if (!$data.Contains('</DirectB2SData>')) { throw 'Invalid two-screen backglass' }
+                  $overlay = '<DMD Target="Backglass" Source="ctrl://gmc/display?id=0" X="148" Y="155" W="1630" H="917" Style="LCD" />'
+                  if (!$data.Contains('ctrl://gmc/display?id=0')) {
+                      if ($data.Contains('</Displays>')) {
+                          $data = $data.Replace('</Displays>', $overlay + '</Displays>')
+                      } elseif ($data -match '<Displays\s*/>') {
+                          $data = $data -replace '<Displays\s*/>', ('<Displays>' + $overlay + '</Displays>')
+                      } else {
+                          $data = $data.Replace('</DirectB2SData>', ('  <Displays>' + $overlay + '</Displays>' + [Environment]::NewLine + '</DirectB2SData>'))
+                      }
+                  }
+                  New-Item -ItemType Directory -Path "$destination/backglass-2screen" | Out-Null
+                  [IO.File]::WriteAllText("$destination/backglass-2screen/$tableName.directb2s", $data)
+              }
+              if (Test-Path -LiteralPath 'default_ini_settings.txt') {
+                  Copy-Item -LiteralPath 'default_ini_settings.txt' -Destination "$destination/$tableName.ini"
+              }
+              if (Test-Path -LiteralPath 'LICENSE') {
+                  Copy-Item -LiteralPath 'LICENSE' -Destination "$destination/TABLE-LICENSE.txt"
+              }
+              @(
+                  "Dark Chaos - $($target.name)"
+                  ''
+                  "1. Put $tableName.vpx and $($production.mediaName).pck together in your Tables folder."
+                  '   Keep the pack filename unchanged. Copy the supplied backglass and any table INI there too.'
+                  "2. Copy plugins/gmc into VPX's plugin directory, keeping the native plugin, libgodot and licenses together."
+                  "   Use this package with the matching VPX platform/architecture: $($target.name)."
+                  '3. Enable GMC in VPX plugin settings ([Plugin.GMC], Enable = 1), then restart VPX.'
+                  '   Optional ScoreView preference: [ScoreView], Priority.GMC = 10.'
+                  '4. For a two-screen cabinet, replace the table backglass with the file in backglass-2screen.'
+                  '   The default artwork is preserved for a separate ScoreView/media screen.'
+                  ''
+                  "Godot $($runtime.godotVersion) pack; GMC source $($runtime.commit)."
+                  'Normal production play does not need the Godot editor or BCP plugin.'
+                  'The optional GLF debug monitor still requires BCP.'
+                  ''
+                  'The existing GMC missing-PCK debug fallback is unchanged.'
+              ) | Set-Content -LiteralPath "$destination/INSTALL.txt"
+              @{
+                  godotVersion=$runtime.godotVersion; gmcRepository=$runtime.repository; gmcCommit=$runtime.commit
+                  target=$target.name; runtimeArchiveSha256=$target.sha256
+                  pack=$production.mediaName + '.pck'; packSha256=$packHash
+              } | ConvertTo-Json | Set-Content -LiteralPath "$destination/runtime.json"
           }
 
-
-          # --------------------------------------------------
-          # WINDOWS PACKAGE
-          # --------------------------------------------------
-
-          Copy-SharedFiles $windowsDir
-
-          Copy-Item `
-            "godot_builds\${tableName}_gmc.exe" `
-            -Destination $windowsDir
-
-
-          # --------------------------------------------------
-          # LINUX PACKAGE
-          # --------------------------------------------------
-
-          Copy-SharedFiles $linuxDir
-
-          Copy-Item `
-            "godot_builds\${tableName}_gmc.x86_64" `
-            -Destination $linuxDir
-
-
-          # --------------------------------------------------
-          # MACOS PACKAGE
-          # --------------------------------------------------
-
-          Copy-SharedFiles $macDir
-
-          Copy-Item `
-            "godot_builds\${tableName}_gmc.zip" `
-            -Destination $macDir
-
-
-          # --------------------------------------------------
-          # DISPLAY FINAL PACKAGES
-          # --------------------------------------------------
-
-          Write-Host ""
-          Write-Host "Windows package:"
-          Get-ChildItem -Recurse $windowsDir
-
-          Write-Host ""
-          Write-Host "Linux package:"
-          Get-ChildItem -Recurse $linuxDir
-
-          Write-Host ""
-          Write-Host "macOS package:"
-          Get-ChildItem -Recurse $macDir
-        shell: pwsh
-
-
-      # --------------------------------------------------
-      # UPLOAD WINDOWS ARTIFACT
-      # --------------------------------------------------
-
-      - name: Upload Windows Build
-        if: steps.check_godot.outputs.exists == 'true'
+      - name: Upload windows-x64
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.gamename.outputs.game_name }}_${{ steps.version.outputs.build_number }}_Windows
-          path: release/windows/
+          name: ${{ steps.version.outputs.game_name }}_${{ steps.version.outputs.build_number }}_windows-x64
+          path: build/releases/${{ steps.version.outputs.build_number }}/windows-x64/
           if-no-files-found: error
 
-
-      # --------------------------------------------------
-      # UPLOAD LINUX ARTIFACT
-      # --------------------------------------------------
-
-      - name: Upload Linux Build
-        if: steps.check_godot.outputs.exists == 'true'
+      - name: Upload windows-x86
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.gamename.outputs.game_name }}_${{ steps.version.outputs.build_number }}_Linux
-          path: release/linux/
+          name: ${{ steps.version.outputs.game_name }}_${{ steps.version.outputs.build_number }}_windows-x86
+          path: build/releases/${{ steps.version.outputs.build_number }}/windows-x86/
           if-no-files-found: error
 
-
-      # --------------------------------------------------
-      # UPLOAD MACOS ARTIFACT
-      # --------------------------------------------------
-
-      - name: Upload macOS Build
-        if: steps.check_godot.outputs.exists == 'true'
+      - name: Upload linux-x64
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.gamename.outputs.game_name }}_${{ steps.version.outputs.build_number }}_macOS
-          path: release/macos/
+          name: ${{ steps.version.outputs.game_name }}_${{ steps.version.outputs.build_number }}_linux-x64
+          path: build/releases/${{ steps.version.outputs.build_number }}/linux-x64/
+          if-no-files-found: error
+
+      - name: Upload linux-aarch64
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.game_name }}_${{ steps.version.outputs.build_number }}_linux-aarch64
+          path: build/releases/${{ steps.version.outputs.build_number }}/linux-aarch64/
+          if-no-files-found: error
+
+      - name: Upload macos-x64
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.game_name }}_${{ steps.version.outputs.build_number }}_macos-x64
+          path: build/releases/${{ steps.version.outputs.build_number }}/macos-x64/
+          if-no-files-found: error
+
+      - name: Upload macos-arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.game_name }}_${{ steps.version.outputs.build_number }}_macos-arm64
+          path: build/releases/${{ steps.version.outputs.build_number }}/macos-arm64/
           if-no-files-found: error
